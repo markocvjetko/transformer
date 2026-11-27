@@ -1,6 +1,7 @@
 import os
 import sys
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -11,16 +12,23 @@ import torch._inductor.config
 from lightning.pytorch.callbacks import EarlyStopping, LearningRateMonitor, ModelCheckpoint, ThroughputMonitor
 from lightning.pytorch.loggers import CSVLogger, WandbLogger
 from lightning.pytorch.profilers import PyTorchProfiler
+from lightning.pytorch.strategies import DDPStrategy
 from omegaconf import II, OmegaConf
+from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
 from torch.profiler import ProfilerActivity, schedule
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 
 import lightning as L
 import wandb
+from datasets import load_dataset, load_from_disk
+from src.datasets.evals import eval_parsing_revised
 from src.datasets.next_token import NextTokenPredictionDataset
 from src.datasets.token_mixture import MixDataset, RandomAccessMixDataset
+from src.eval.cloze_eval import cloze_fn
 from src.lightning.lit_gpt import LitGPT
-from src.lightning.utils.git_callback import GradNormLogger
+from src.lightning.utils.cloze_callback import ClozeEvalCallback
+from src.lightning.utils.gradnorm_logger import GradNormLogger
+from src.lightning.utils.translate_callback import TranslateEvalCallback
 from src.metrics.metrics import BitsPerByte
 from src.models.lm import DecoderLM
 from src.tokenizers.BPE import BytePairEncoding
@@ -31,10 +39,27 @@ print("toch version", torch.__version__)
 torch.set_float32_matmul_precision("medium")
 torch._inductor.config.coordinate_descent_tuning = True
 
+PARSERS = {
+    "eu-mmlu-hr": eval_parsing_revised.parse_eu_mmlu_hr,
+    "eu-mmlu-en": eval_parsing_revised.parse_eu_mmlu_en,
+    "belebele-hr": eval_parsing_revised.parse_belebele_hr,
+    "belebele-en": eval_parsing_revised.parse_belebele_en,
+    "copa-hr": eval_parsing_revised.parse_copa_hr,
+    "copa-en": eval_parsing_revised.parse_copa_en,
+    "flores-bs-en": eval_parsing_revised.parse_flores_bs_en,
+    "flores-en-bs": eval_parsing_revised.parse_flores_en_bs,
+    "flores-hr-en": eval_parsing_revised.parse_flores_hr_en,
+    "flores-en-hr": eval_parsing_revised.parse_flores_en_hr,
+}
+
+def load_eval_dataset(path):
+    path = Path(path)
+    return load_from_disk(path) if (path / "dataset_dict.json").exists() else load_dataset(str(path))
+
 
 @dataclass
 class TokenizerConfig:
-    path: Path = paths.EXPERIMENTS_DIR / "1B-model/hr_en_bs_tokenizer_48000"
+    path: Path = paths.EXPERIMENTS_DIR / "1B-model/hr_en_bs_tokenizer_48000_revised"
 
 
 @dataclass
@@ -54,8 +79,8 @@ class ModelConfig:
     ff_type: str = "swiglu"  # swiglu or gelu
     use_bias: bool = False
     intra_doc_mask: bool = True
-    compile_model: bool = True
-    compile_mode: str = "max-autotune-no-cudagraphs"  # "default"
+    compile_model: bool = False
+    compile_mode: str = "default"  # "default"
     compile_loss: bool = True
     fused_ce: bool = False
     use_torch_sdpa: bool = True
@@ -94,6 +119,7 @@ class CheckpointConfig:
     save_top_k: int = 3
     save_last: bool = True
     every_n_train_steps: int = 50
+    save_every_n_steps: int | None = None  # also refresh last.ckpt every n optimizer steps (None: only on val)
     train_step_ratio: float = 0.25
     monitor: str = "val_loss"
     mode: str = "min"
@@ -137,7 +163,8 @@ class TrainerConfig:
     precision: str = "bf16-mixed"
     devices: int = -1  # -1 uses all available
     num_nodes: int = 1
-    strategy: str = "auto"  # auto, ddp
+    strategy: str = "auto"  # auto, ddp, ddp_tuned, ddp_tuned_fp32
+    ddp_timeout_min: int = 10  # ddp_tuned*: a hung collective kills the job after this (torch default 30)
     accumulate_grad_batches: int = 16
     gradient_clip_val: float | None = 0.5
     log_every_n_steps: int = 25
@@ -186,6 +213,41 @@ class ValDatasetConfig:
 
 
 @dataclass
+class ValClozeDatasetConfig:
+    names: list[str] = field(  # parser looked up in PARSERS by name
+        default_factory=lambda: ["eu-mmlu-hr", "eu-mmlu-en", "belebele-hr", "belebele-en", "copa-hr", "copa-en"]
+    )
+    paths: list[Path] = field(
+        default_factory=lambda: [
+            paths.DATA_DIR / "raw/eu-mmlu-hr",
+            paths.DATA_DIR / "raw/eu-mmlu-en",
+            paths.DATA_DIR / "raw/belebele-hr",
+            paths.DATA_DIR / "raw/belebele-en",
+            paths.DATA_DIR / "raw/copa-hr",
+            paths.DATA_DIR / "raw/copa-en",
+        ]
+    )
+    max_samples: int | None = 1000
+
+
+@dataclass
+class ValTranslateDatasetConfig:
+    names: list[str] = field(  # parser looked up in PARSERS by name
+        default_factory=lambda: ["flores-bs-en", "flores-en-bs", "flores-hr-en", "flores-en-hr"]
+    )
+    paths: list[Path] = field(
+        default_factory=lambda: [
+            paths.DATA_DIR / "raw/flores-bs-en",
+            paths.DATA_DIR / "raw/flores-bs-en",
+            paths.DATA_DIR / "raw/flores-en-hr",
+            paths.DATA_DIR / "raw/flores-en-hr",
+        ]
+    )
+    max_samples: int | None = 200
+    max_new_tokens: int = 128
+
+
+@dataclass
 class Config:
     project_name: str = "1B-local-testing"
     save_dir: Path | None = paths.EXPERIMENTS_DIR / "1B-local-testing"
@@ -205,6 +267,8 @@ class Config:
     trainer: TrainerConfig = field(default_factory=TrainerConfig)
     train_dataset: TrainDatasetConfig = field(default_factory=TrainDatasetConfig)
     val_dataset: ValDatasetConfig = field(default_factory=ValDatasetConfig)
+    val_cloze_dataset: ValClozeDatasetConfig = field(default_factory=ValClozeDatasetConfig)
+    val_translate_dataset: ValTranslateDatasetConfig = field(default_factory=ValTranslateDatasetConfig)
 
 
 # resolves ${paths:DATA_DIR} / ${paths:EXPERIMENTS_DIR} in yaml configs
@@ -220,8 +284,21 @@ def load_config(config_path: str | None, cli_overrides: list[str] | None = None)
     return cfg
 
 
-def main():
+class Rotated(Dataset):
+    """ds[(i + offset) % len(ds)]: the plan rotated by offset without an index array (2 GB per rank at 500B tokens)."""
 
+    def __init__(self, ds, offset):
+        self.ds, self.offset = ds, offset
+
+    def __len__(self):
+        return len(self.ds)
+
+    def __getitem__(self, i):
+        return self.ds[(i + self.offset) % len(self.ds)]
+
+
+def main():
+    print("Starting training...")
     # usage: python <script_name>.py experiment.yaml batch_size=128 optimizer.lr=1e-3
     args = sys.argv[1:]
     yaml_path = args[0] if args and "=" not in args[0] else None
@@ -243,6 +320,18 @@ def main():
             cfg.train_dataset.weights,
             cfg.train_dataset.seed,
         )
+        # NOTE: resume with the saving run's grad accum (or larger): Lightning restores the epoch's micro-batch count,
+        # so a smaller accum ends the epoch before max_steps and replays the plan from the rotated start
+        if cfg.trainer.resume_from:  # rotate the plan so a resumed run starts where the checkpoint left off
+            ckpt = cfg.trainer.resume_from
+            ckpt = Path(cfg.checkpoint.save_dir) / "last.ckpt" if ckpt == "last" else Path(ckpt).expanduser()
+            global_step = torch.load(ckpt, map_location="cpu", mmap=True, weights_only=False)["global_step"]
+            world_size = (
+                cfg.trainer.devices if cfg.trainer.devices > 0 else torch.cuda.device_count()
+            ) * cfg.trainer.num_nodes
+            offset = global_step * cfg.trainer.accumulate_grad_batches * cfg.train_dataset.batch_size * world_size
+            ds_train = Rotated(ds_train, offset)
+
     else:
         raise ValueError("unknown dataset mode")
 
@@ -277,11 +366,12 @@ def main():
             drop_last=True,
             pin_memory=True,
             prefetch_factor=4,
-            persistent_workers=True,
+            persistent_workers=False,  # free their memory before the post-validation save, which can OOM after a resume
         )
         for ds in ds_val
     ]
 
+    L.seed_everything(cfg.train_dataset.seed)  # same init across runs, so mixture ablations compare like with like
     model = DecoderLM(
         vocab_size=cfg.model.vocab_size,
         seq_len=cfg.model.seq_len,
@@ -347,6 +437,44 @@ def main():
                 mode=cfg.checkpoint.mode,
             )
         )
+        if cfg.checkpoint.save_every_n_steps:  # save_top_k=0: writes only last.ckpt, overwriting it each time
+            callbacks.append(
+                ModelCheckpoint(
+                    dirpath=cfg.checkpoint.save_dir,
+                    save_top_k=0,
+                    save_last=True,
+                    every_n_train_steps=cfg.checkpoint.save_every_n_steps,
+                )
+            )
+
+    for name, path in zip(cfg.val_cloze_dataset.names, cfg.val_cloze_dataset.paths):
+        ds = load_eval_dataset(path)
+        split = "test" if "test" in ds else "validation" if "validation" in ds else "train"
+        callbacks.append(
+            ClozeEvalCallback(
+                ds[split],
+                PARSERS[name],
+                tokenizer,
+                name,
+                pad_token_id=tokenizer._special_vocab["<PAD>"],
+                max_samples=cfg.val_cloze_dataset.max_samples,
+            )
+        )
+
+    for name, path in zip(cfg.val_translate_dataset.names, cfg.val_translate_dataset.paths):
+        ds = load_eval_dataset(path)
+        split = "test" if "test" in ds else "validation" if "validation" in ds else "train"
+        callbacks.append(
+            TranslateEvalCallback(
+                ds[split],
+                PARSERS[name],
+                tokenizer,
+                name,
+                max_samples=cfg.val_translate_dataset.max_samples,
+                max_new_tokens=cfg.val_translate_dataset.max_new_tokens,
+            )
+        )
+
     if cfg.early_stopping.enabled:
         callbacks.append(
             EarlyStopping(
@@ -370,6 +498,7 @@ def main():
                 window_size=100,
             )
         )
+
 
     if cfg.grad_norm_logger.enabled:
         callbacks.append(GradNormLogger())
@@ -405,6 +534,20 @@ def main():
     else:
         profiler = None
 
+    if cfg.trainer.strategy in ("ddp_tuned", "ddp_tuned_fp32"):
+        strategy = DDPStrategy(
+            gradient_as_bucket_view=True,  # no extra gradient copy into the comm buckets
+            # graph never changes; lets DDP skip per-step bookkeeping. Off with grad accumulation:
+            # static_graph + no_sync trips an INTERNAL ASSERT (expect_autograd_hooks_) in the DDP reducer
+            static_graph=cfg.trainer.accumulate_grad_batches == 1,
+            bucket_cap_mb=100,  # fewer, larger all-reduces (default 25)
+            # all-reduce grads in bf16: half the traffic; ddp_tuned_fp32 keeps full-precision grads
+            ddp_comm_hook=default_hooks.bf16_compress_hook if cfg.trainer.strategy == "ddp_tuned" else None,
+            timeout=timedelta(minutes=cfg.trainer.ddp_timeout_min),
+        )
+    else:
+        strategy = cfg.trainer.strategy
+
     print(f"Training for {max_steps} optimizer steps")
     print(
         f"Effective token count per batch: {tokens_per_optim_step} "
@@ -421,7 +564,7 @@ def main():
         num_nodes=cfg.trainer.num_nodes,
         accumulate_grad_batches=cfg.trainer.accumulate_grad_batches,
         gradient_clip_val=cfg.trainer.gradient_clip_val,
-        strategy=cfg.trainer.strategy,
+        strategy=strategy,
         precision=cfg.trainer.precision,
         log_every_n_steps=cfg.trainer.log_every_n_steps,
         val_check_interval=int(max_steps * cfg.trainer.val_check_interval) * cfg.trainer.accumulate_grad_batches,
