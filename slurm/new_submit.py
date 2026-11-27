@@ -5,9 +5,12 @@ This script is intented to be used as an entry point for all slurm jobs on Jean 
 """
 
 import argparse
+import faulthandler
 import importlib
 import json
+import os
 import shutil
+import signal
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -34,10 +37,10 @@ CLUSTER_PROFILES = {
             "slurm_account": "iso1996",
             "slurm_constraint": "MI250",
             "slurm_qos": None,
-            "slurm_exclude": "g1046,g1100",
-            "nodes": 24,
+            "slurm_exclude": "g1039,g1040,g1041,g1042,g1046,g1100,g1177",
+            "nodes": 64,
             "gpus_per_node": 8,
-            "tasks_per_node": 8,
+            "tasks_per_node": 1,
             "cpus_per_task": 8,
             "timeout_min": 24 * 60,
         },
@@ -75,6 +78,7 @@ class ClusterConfig:
     tasks_per_node: int = 4
     cpus_per_task: int = 10  # --cpus-per-task   (generic)
     timeout_min: int = 19 * 60 + 59  # --time=18:59:00 → 1139 min (generic)
+    dependency: str | None = None  # --dependency, e.g. "afterany:5761926"
 
     # name: str = "transformer"  # --job-name        (generic)
     # slurm_account: str = "imi@v100"  # --account imi@v100 imi@cpu
@@ -100,6 +104,26 @@ class ClusterConfig:
 
 
 def _run_entry(module_path: str, argv: list[str]):
+    triton_dir = f"/tmp/triton-{os.environ['SLURM_JOB_ID']}"
+    os.environ["TRITON_CACHE_DIR"] = triton_dir
+    # one inductor cache per rank, node-local: a shared one races on its json files (JSONDecodeError at compile),
+    # and per-rank caches on Lustre are ~800 files each (≈400k inodes at 512 ranks)
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = f"/tmp/inductor-{os.environ['SLURM_JOB_ID']}/rank{os.environ['SLURM_PROCID']}"
+    os.environ.setdefault("NCCL_DEBUG", "WARN")
+    # flight recorder: on a collective timeout each rank dumps its last collectives, showing which ranks never joined.
+    # Old and new names of each setting; dumps go to TMPDIR (per job, on Lustre), not node-local /tmp
+    for name, value in [
+        ("TORCH_NCCL_DUMP_ON_TIMEOUT", "1"),
+        ("TORCH_FR_BUFFER_SIZE", "2000"),
+        ("TORCH_NCCL_TRACE_BUFFER_SIZE", "2000"),
+        ("TORCH_FR_DUMP_TEMP_FILE", f"{os.environ['TMPDIR']}/fr_trace_rank_"),
+        ("TORCH_NCCL_DEBUG_INFO_TEMP_FILE", f"{os.environ['TMPDIR']}/fr_trace_rank_"),
+        # writing to this pipe dumps the flight recorder now, without waiting for the timeout
+        ("TORCH_NCCL_DEBUG_INFO_PIPE_FILE", f"{os.environ['TMPDIR']}/fr_pipe_rank_"),
+    ]:
+        os.environ.setdefault(name, value)
+    # scancel --signal=USR1 <job>.<step>: every rank prints its Python stack to its .err, training continues
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
     module = importlib.import_module(module_path)
     print(f"Training module: {module.__file__}", flush=True)
     old_argv = sys.argv
@@ -188,6 +212,8 @@ def main(argv=None):
     log_folder = run_dir / "slurm"
     executor = submitit.AutoExecutor(folder=log_folder, cluster=None)
     params = {k: v for k, v in OmegaConf.to_container(cfg_cluster, resolve=True).items() if v is not None}
+    if "dependency" in params:  # no submitit parameter for it; goes straight to sbatch
+        params["slurm_additional_parameters"] = {"dependency": params.pop("dependency")}
     print(params)
     executor.update_parameters(
         **params,
