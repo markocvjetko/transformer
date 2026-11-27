@@ -18,7 +18,7 @@ def parse_eu_mmlu_hr(sample, tokenizer):
     ]
     correct = sample["Answer"]
 
-    question = [tokenizer._special_vocab["<HR>"]] + tokenizer.tokenize(question, add_special=False)
+    question = [tokenizer._special_vocab["<BOS>"]] + tokenizer.tokenize(question, add_special=False)
     answers = [tokenizer.tokenize(a, add_special=False) for a in answers]
     correct = int(correct)
 
@@ -39,7 +39,7 @@ def parse_eu_mmlu_en(sample, tokenizer):
     ]
     correct = sample["Answer"]
 
-    question = [tokenizer._special_vocab["<EN>"]] + tokenizer.tokenize(question, add_special=False)
+    question = [tokenizer._special_vocab["<BOS>"]] + tokenizer.tokenize(question, add_special=False)
     answers = [tokenizer.tokenize(a, add_special=False) for a in answers]
     correct = int(correct)
 
@@ -57,18 +57,6 @@ def parse_belebele_hr(sample, tokenizer):
         + "Pitanje: "
         + sample["question"]
         + "\n"
-        # + "A: "
-        # + sample["mc_answer1"]
-        # + "\n"
-        # + "B: "
-        # + sample["mc_answer2"]
-        # + "\n"
-        # + "C: "
-        # + sample["mc_answer3"]
-        # + "\n"
-        # + "D: "
-        # + sample["mc_answer4"]
-        # + "\n"
         + "Odgovor:"
     )
     answers = [
@@ -79,7 +67,7 @@ def parse_belebele_hr(sample, tokenizer):
     ]
     correct = sample["correct_answer_num"]
 
-    question = [tokenizer._special_vocab["<HR>"]] + tokenizer.tokenize(question, add_special=False)
+    question = [tokenizer._special_vocab["<BOS>"]] + tokenizer.tokenize(question, add_special=False)
     answers = [tokenizer.tokenize(a, add_special=False) for a in answers]
     correct = int(correct) - 1
 
@@ -93,18 +81,6 @@ def parse_belebele_en(sample, tokenizer):
         + "Question: "
         + sample["question"]
         + "\n"
-        # + "A: "
-        # + sample["mc_answer1"]
-        # + "\n"
-        # + "B: "
-        # + sample["mc_answer2"]
-        # + "\n"
-        # + "C: "
-        # + sample["mc_answer3"]
-        # + "\n"
-        # + "D: "
-        # + sample["mc_answer4"]
-        # + "\n"
         + "Answer:"
     )
     answers = [
@@ -115,7 +91,7 @@ def parse_belebele_en(sample, tokenizer):
     ]
     correct = sample["correct_answer_num"]
 
-    question = [tokenizer._special_vocab["<EN>"]] + tokenizer.tokenize(question, add_special=False)
+    question = [tokenizer._special_vocab["<BOS>"]] + tokenizer.tokenize(question, add_special=False)
     answers = [tokenizer.tokenize(a, add_special=False) for a in answers]
     correct = int(correct) - 1
 
@@ -128,34 +104,59 @@ def parse_belebele_en(sample, tokenizer):
 
 
 
+# prompt matches the parallel training data: <BOS> <2XX> source <SEP> -> target <EOS>
+# returns (prompt token ids, reference text)
+
+
 def parse_flores_bs_en(sample, tokenizer):
 
     original = sample["sentence_bos_Latn"]
     translation = sample["sentence_eng_Latn"]
 
     original = (
-        [tokenizer._special_vocab["<TRANSLATE>"]]
-    + [tokenizer._special_vocab["<BS>"]]
-    + tokenizer.tokenize(original, add_special=False)
-    + [tokenizer._special_vocab["<EN>"]]
+        [tokenizer._special_vocab["<BOS>"], tokenizer._special_vocab["<2EN>"]]
+        + tokenizer.tokenize(original, add_special=False)
+        + [tokenizer._special_vocab["<SEP>"]]
     )
-
-    translation = [tokenizer.tokenize(translation, add_special=False)]
     return original, translation
 
 
-def parse_flores_en_hr(sample, tokenizer):
+def parse_flores_en_bs(sample, tokenizer):
+
+    original = sample["sentence_eng_Latn"]
+    translation = sample["sentence_bos_Latn"]
+
+    original = (
+        [tokenizer._special_vocab["<BOS>"], tokenizer._special_vocab["<2BS>"]]
+        + tokenizer.tokenize(original, add_special=False)
+        + [tokenizer._special_vocab["<SEP>"]]
+    )
+    return original, translation
+
+
+def parse_flores_hr_en(sample, tokenizer):
 
     original = sample["sentence_hrv_Latn"]
     translation = sample["sentence_eng_Latn"]
 
     original = (
-        [tokenizer._special_vocab["<TRANSLATE>"]] 
-        + [tokenizer._special_vocab["<HR>"]]
-        + tokenizer.tokenize(original, add_special=False) 
-        + [tokenizer._special_vocab["<EN>"]]
+        [tokenizer._special_vocab["<BOS>"], tokenizer._special_vocab["<2EN>"]]
+        + tokenizer.tokenize(original, add_special=False)
+        + [tokenizer._special_vocab["<SEP>"]]
     )
-    translation = [tokenizer.tokenize(translation, add_special=False)]
+    return original, translation
+
+
+def parse_flores_en_hr(sample, tokenizer):
+
+    original = sample["sentence_eng_Latn"]
+    translation = sample["sentence_hrv_Latn"]
+
+    original = (
+        [tokenizer._special_vocab["<BOS>"], tokenizer._special_vocab["<2HR>"]]
+        + tokenizer.tokenize(original, add_special=False)
+        + [tokenizer._special_vocab["<SEP>"]]
+    )
     return original, translation
 
 
@@ -167,19 +168,19 @@ def parse_flores_en_hr(sample, tokenizer):
 def parse_copa_en(sample, tokenizer):
 
     if sample["question"] == "effect":
-        connector = "Effect: "
+        connector = " Effect:"
     elif sample["question"] == "cause":
-        connector = "Cause: "
+        connector = " Cause:"
         
     premise = (
-        sample["premise"]
+        sample["premise"].strip()
         + connector
     )
     answers = [
-        " " + sample["choice1"],
-        " " + sample["choice2"],
+        " " + sample["choice1"].strip(),
+        " " + sample["choice2"].strip(),
     ]
-    premise = [tokenizer._special_vocab["<EN>"]] + tokenizer.tokenize(premise, add_special=False)
+    premise = [tokenizer._special_vocab["<BOS>"]] + tokenizer.tokenize(premise, add_special=False)
     answers = [tokenizer.tokenize(a, add_special=False) for a in answers]
     correct = sample["label"]
 
@@ -190,20 +191,20 @@ def parse_copa_hr(sample, tokenizer):
 
 
     if sample["question"] == "effect":
-        connector = "Posljedica:"
+        connector = " Posljedica:"
     elif sample["question"] == "cause":
-        connector = "Uzrok:"
+        connector = " Uzrok:"
         
     premise = (
-        sample["premise"]
+        sample["premise"].strip()
         + connector
     )
     answers = [
-        " " + sample["choice1"],
-        " " + sample["choice2"],
+        " " + sample["choice1"].strip(),
+        " " + sample["choice2"].strip(),
     ]
 
-    premise = [tokenizer._special_vocab["<HR>"]] + tokenizer.tokenize(premise, add_special=False)
+    premise = [tokenizer._special_vocab["<BOS>"]] + tokenizer.tokenize(premise, add_special=False)
     answers = [tokenizer.tokenize(a, add_special=False) for a in answers]
     correct = sample["label"]
 
