@@ -4652,6 +4652,7 @@ dependencies = [
     { name = "lightning" },
     { name = "lxml" },
     { name = "matplotlib" },
+    { name = "numba" },
     { name = "omegaconf" },
     { name = "optuna" },
     { name = "optuna-dashboard" },
@@ -4670,7 +4671,6 @@ dependencies = [
 [package.optional-dependencies]
 dev = [
     { name = "docling" },
-    { name = "numba" },
     { name = "ruff" },
     { name = "transformers" },
 ]
@@ -4688,7 +4688,7 @@ requires-dist = [
     { name = "lightning" },
     { name = "lxml" },
     { name = "matplotlib" },
-    { name = "numba", marker = "extra == 'dev'" },
+    { name = "numba" },
     { name = "omegaconf" },
     { name = "optuna" },
     { name = "optuna-dashboard" },
