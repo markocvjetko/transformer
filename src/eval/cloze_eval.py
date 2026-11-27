@@ -7,7 +7,7 @@ from omegaconf import OmegaConf
 from torch.nn.utils.rnn import pad_sequence
 from tqdm import tqdm
 
-from src.datasets.evals import eval_parsing
+from src.eval import eval_parsing
 from src.lightning.lit_gpt import LitGPT, load_dataset
 from src.models.lm import DecoderLM
 from src.tokenizers.BPE import BytePairEncoding
@@ -50,6 +50,34 @@ def load_model(model_path, model_cfg):
     del lit
     return model
 
+def cloze_fn(question, answers, correct, pad_token_id, model, device):
+    
+        question = torch.tensor(question, device=device)
+        answers = [torch.tensor(a, device=device) for a in answers]
+        answers = pad_sequence(answers, batch_first=True, padding_value=pad_token_id)
+        answer_lens = torch.where(answers[:] != pad_token_id, 1.0, 0.0).sum(dim=1)
+        # print(answer_lens)
+        querry = torch.cat((question.unsqueeze(0).repeat(answers.size(0), 1), answers), dim=1)
+
+        with torch.no_grad():
+            logits = model.forward(querry)
+
+        log_probs = logits.log_softmax(dim=-1)
+        selected_log_probs = (
+            log_probs[:, question.shape[0] - 1 : -1, :]
+            .gather(dim=-1, index=querry[:, question.shape[0] :, None].long())
+            .squeeze(dim=-1)
+        )
+        prob_sum = (
+            torch.where(answers != pad_token_id, selected_log_probs, 0).sum(dim=1)
+            / answer_lens
+        )
+        # print(prob_sum)
+        # print(selected_log_probs)
+        if prob_sum.argmax().item() == int(correct):
+            return 1
+        else:
+            return 0
 
 def main():
 
@@ -60,13 +88,13 @@ def main():
     model.to(device=cfg_eval.device)
 
     presets = {
-        # "eu-mmlu-hr": ("EC-DGT-AI/EU-MMLU", "data/*/HR_HR/*", "raw/eu-mmlu-hr"),
-        # "eu-mmlu-en": ("EC-DGT-AI/EU-MMLU", "data/*/EN_GB/*", "raw/eu-mmlu-en"),
-        # "belebele-en": ("facebook/belebele", "data/eng_Latn.jsonl", "raw/belebele-en"),
-        # "belebele-hr": ("facebook/belebele", "data/hrv_Latn.jsonl", "raw/belebele-hr"),
+        "eu-mmlu-hr": ("EC-DGT-AI/EU-MMLU", "data/*/HR_HR/*", "raw/eu-mmlu-hr"),
+        "eu-mmlu-en": ("EC-DGT-AI/EU-MMLU", "data/*/EN_GB/*", "raw/eu-mmlu-en"),
+        "belebele-en": ("facebook/belebele", "data/eng_Latn.jsonl", "raw/belebele-en"),
+        "belebele-hr": ("facebook/belebele", "data/hrv_Latn.jsonl", "raw/belebele-hr"),
         # "flores-bs-en": ("facebook/flores", "data/pair/bos_Latn-eng_Latn.jsonl", "raw/flores-bs-en"),
         # "flores-en-hr": ("facebook/flores", "data/pair/hrv_Latn-eng_Latn.jsonl", "raw/flores-en-hr"),
-        # "copa-hr": ("classla/copa_hr", "data.zip", "raw/copa-hr"),
+        "copa-hr": ("classla/copa_hr", "data.zip", "raw/copa-hr"),
         "copa-en": ("pkavumba/balanced-copa", "*.csv", "raw/copa-en"),
     }
 
@@ -88,40 +116,11 @@ def main():
         print(f"Evaluating {preset} on {split} split with {len(dataset[split])} samples")
         for idx in tqdm(range(len(dataset[split]))):
             question, answers, correct = parse_fn(dataset[split][idx], tokenizer)
-            # print(tokenizer.decode(question))
-            # print([tokenizer.decode(a) for a in answers])
-            # print(tokenizer.decode(correct))
 
-            question = torch.tensor(question, device=cfg_eval.device)
-            answers = [torch.tensor(a, device=cfg_eval.device) for a in answers]
-            answers = pad_sequence(answers, batch_first=True, padding_value=tokenizer._special_vocab["<PAD>"])
-            answer_lens = torch.where(answers[:] != tokenizer._special_vocab["<PAD>"], 1.0, 0.0).sum(dim=1)
-            # print(answer_lens)
-            querry = torch.cat((question.unsqueeze(0).repeat(answers.size(0), 1), answers), dim=1)
+            total_correct += cloze_fn(question, answers, correct, tokenizer._special_vocab["<PAD>"], model, cfg_eval.device)
 
-            with torch.no_grad():
-                logits = model.forward(querry)
+        print(f"Final accuracy on {preset}: {total_correct / len(dataset[split])}") 
 
-            log_probs = logits.log_softmax(dim=-1)
-            selected_log_probs = (
-                log_probs[:, question.shape[0] - 1 : -1, :]
-                .gather(dim=-1, index=querry[:, question.shape[0] :, None].long())
-                .squeeze(dim=-1)
-            )
-            prob_sum = (
-                torch.where(answers != tokenizer._special_vocab["<PAD>"], selected_log_probs, 0).sum(dim=1)
-                / answer_lens
-            )
-            # print(prob_sum)
-            # print(selected_log_probs)
-            if prob_sum.argmax().item() == int(correct):
-                total_correct += 1
-
-        print(total_correct / (idx + 1))
-        # print(tokens_new)
-        # print(len(tokens_new[0]))
-        # full = tokenizer.decode(tokens_new[0].tolist(), add_special=True)
-        # print(full)
 
 
 if __name__ == "__main__":
