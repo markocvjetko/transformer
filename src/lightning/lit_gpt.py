@@ -113,7 +113,7 @@ class LitGPT(L.LightningModule):
                 loss,
                 on_step=False,
                 on_epoch=True,
-                sync_dist=False,
+                sync_dist=True,
                 add_dataloader_idx=False,
             )
             self.log(
@@ -121,12 +121,12 @@ class LitGPT(L.LightningModule):
                 bpb.mean(),
                 on_step=False,
                 on_epoch=True,
-                sync_dist=False,
+                sync_dist=True,
                 add_dataloader_idx=False,
             )
         else:
-            self.log("val_loss", loss, on_step=False, on_epoch=True, sync_dist=False, add_dataloader_idx=False)
-            self.log("val_bpb", bpb.mean(), on_step=False, on_epoch=True, sync_dist=False, add_dataloader_idx=False)
+            self.log("val_loss", loss, on_step=False, on_epoch=True, sync_dist=True, add_dataloader_idx=False)
+            self.log("val_bpb", bpb.mean(), on_step=False, on_epoch=True, sync_dist=True, add_dataloader_idx=False)
 
         return loss
 
