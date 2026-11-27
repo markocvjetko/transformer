@@ -464,19 +464,62 @@ class DecoderLM(nn.Module):
             return h
         return self.ff_output(h)
 
-    def generate(self, x: torch.Tensor, temperature=1.0, seq_len=256, top_k=50, top_p=1.0):
-        # TODO: ADD top_p SUPPORT, place model in EVAL?
+    def generate(
+        self, x: torch.Tensor, temperature=1.0, seq_len=256, top_k=50, top_p=1.0, repetition_penalty=1.0, window=256
+    ):
+
         with torch.no_grad():
             while x.shape[-1] < seq_len:
                 logits = self(x, padding_mask=x == self.pad_token_id)[:, -1, :]
+                if repetition_penalty != 1.0:
+                    recent = x[:, -window:]
+                    prev = logits.gather(1, recent)
+                    prev = torch.where(prev > 0, prev / repetition_penalty, prev * repetition_penalty)
+                    logits = logits.scatter(1, recent, prev)
                 logits /= temperature
                 probs = torch.softmax(logits, dim=-1)
-                top_k_vals, top_k_idx = torch.topk(probs, top_k, dim=-1)
-                cumsum_masked = top_k_vals
-                samples = torch.multinomial(cumsum_masked, num_samples=1)
+                top_k_vals, top_k_idx = torch.topk(probs, top_k, dim=-1)  # sorted descending
+                # top-p: drop tokens once the mass before them already reaches top_p (always keeps the first)
+                top_k_vals = top_k_vals * (top_k_vals.cumsum(-1) - top_k_vals < top_p)
+                samples = torch.multinomial(top_k_vals, num_samples=1)
 
                 x = torch.cat((x, torch.gather(top_k_idx, dim=1, index=samples)), dim=-1)
         return x
+
+    @torch.no_grad()
+    def beam_search(self, x: torch.Tensor, n_beams=4, max_new_tokens=128, alpha=0.8):
+        """
+        Args:
+            x: (1, L) prompt token ids
+            alpha: length normalisation exponent, final score = logprob / len**alpha
+        Returns:
+            (1, L + T) the best beam; finished beams are right-padded with pad_token_id after <EOS>
+        """
+        if x.shape[0] != 1:
+            raise ValueError("beam_search supports a single prompt (batch size 1)")
+        prompt_len = x.shape[1]
+        beams = x.repeat(n_beams, 1)
+        scores = torch.full((n_beams,), float("-inf"), device=x.device)
+        scores[0] = 0.0  # all beams start identical, so expand only the first one
+        done = torch.zeros(n_beams, dtype=torch.bool, device=x.device)
+
+        for _ in range(min(max_new_tokens, self.seq_len - prompt_len)):
+            logits = self(beams, padding_mask=beams == self.pad_token_id)[:, -1].float()
+            logp = F.log_softmax(logits, dim=-1)
+            # finished beams may only continue with <PAD> at no cost
+            logp[done] = float("-inf")
+            logp[done, self.pad_token_id] = 0.0
+
+            scores, idx = (scores[:, None] + logp).view(-1).topk(n_beams)
+            beam_idx, tok = idx // logp.shape[-1], idx % logp.shape[-1]
+            beams = torch.cat((beams[beam_idx], tok[:, None]), dim=-1)
+            done = done[beam_idx] | (tok == self.eos_token_id)
+            if done.all():
+                break
+
+        lengths = (beams[:, prompt_len:] != self.pad_token_id).sum(-1).clamp(min=1)
+        best = (scores / lengths.float() ** alpha).argmax()
+        return beams[best : best + 1]
 
 
 if __name__ == "__main__":
