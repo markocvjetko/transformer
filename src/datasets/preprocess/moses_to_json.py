@@ -15,9 +15,11 @@ Precedence: defaults < preset < config file < cli.
 #     python -m src.datasets.preprocess.moses_to_json preset=$preset
 # done
 
+import itertools
 import json
 from dataclasses import dataclass
 from pathlib import Path
+import random
 
 from omegaconf import MISSING, OmegaConf
 
@@ -56,8 +58,8 @@ PRESETS = {
         output=INTERIM / "macocu-bs-en-sent/MacoCu-bs-en.jsonl",
     ),
     "dgt_hr_en": dict(
-        file1=RAW / "dgt-hr-en-v2021/DGT.en-hr.hr",
-        file2=RAW / "dgt-hr-en-v2021/DGT.en-hr.en",
+        file1=RAW / "dgt-en-hr-v2021/DGT.en-hr.hr",
+        file2=RAW / "dgt-en-hr-v2021/DGT.en-hr.en",
         lang1="hr",
         lang2="en",
         output=INTERIM / "dgt-en-hr-v2021/DGT-en-hr.jsonl",
@@ -71,6 +73,7 @@ class Config:
     file2: Path = MISSING
     lang1: str = MISSING
     lang2: str = MISSING
+    max_merge: int = 4  #
     output: Path = MISSING
 
 
@@ -97,10 +100,24 @@ def main():
         open(cfg.file2, encoding="utf-8") as f2,
         open(cfg.output, "w", encoding="utf-8") as out,
     ):
+
         for l1, l2 in zip(f1, f2, strict=True):
-            doc = {cfg.lang1: l1.rstrip("\n"), cfg.lang2: l2.rstrip("\n")}
+            doc = {cfg.lang1: l1.strip(), cfg.lang2: l2.strip()}
+
             out.write(json.dumps(doc, ensure_ascii=False) + "\n")
 
+        if cfg.max_merge > 1:
+            rng = random.Random(0)
+            f1.seek(0)
+            f2.seek(0)
+            pairs = zip(f1, f2, strict=True)
+            while group := list(itertools.islice(pairs, rng.randint(2, cfg.max_merge))):
+                doc = {
+                    cfg.lang1: " ".join(l1.strip() for l1, _ in group),
+                    cfg.lang2: " ".join(l2.strip() for _, l2 in group),
+
+                }
+                out.write(json.dumps(doc, ensure_ascii=False) + "\n")
 
 if __name__ == "__main__":
     main()

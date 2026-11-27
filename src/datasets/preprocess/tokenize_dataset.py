@@ -24,6 +24,7 @@ import numpy as np
 from omegaconf import OmegaConf
 
 from datasets import load_dataset, load_from_disk
+from src.datasets.preprocess import encodings
 from src.tokenizers.BPE import BytePairEncoding
 from src.utils import paths
 
@@ -36,7 +37,7 @@ class Config:
     n_shards: int = 500
     n_workers: int = 35
     encoder: str = "classla_hr"  # classla fineweb_en fineweb_hr macocu
-
+    rm_lang_tag: bool = False  # remove language tags at the beginning of each document
     tokenizer_path: Path = paths.EXPERIMENTS_DIR / "gpt2-test-large/BPE_vocab_48007_hr_en"
     dataset_path: Path = paths.DATA_DIR / "raw/classla-web-hr-v2/CLASSLA-web.hr.2.0.jsonl"
     save_path: Path = paths.DATA_DIR / "processed/classla_hr_v2_48007_tok"
@@ -53,90 +54,21 @@ def load_config(argv: list[str] | None = None) -> Config:
     return OmegaConf.to_object(cfg)
 
 
-### -------
-### CLASSLA
-### -------
-
-
-def encode_classla_hr(doc, tok):
-    sv = tok._special_vocab
-    return [sv["<HR>"], *tok.tokenize(doc["text"]), sv["<EOS>"]]
-
-
-def encode_classla_bs(doc, tok):
-    sv = tok._special_vocab
-    return [sv["<BS>"], *tok.tokenize(doc["text"]), sv["<EOS>"]]
-
-
-### -------
-### PARALLEL CORPORA
-### -------
-
-
-def encode_macocu_hr_en(doc, tok):
-    sv = tok._special_vocab
-    hr = tok.tokenize(doc["hr"])
-    en = tok.tokenize(doc["en"])
-    return (
-        [sv["<TRANSLATE>"], sv["<HR>"]]
-        + hr
-        + [sv["<EN>"]]
-        + en
-        + [sv["<EOS>"]]
-        + [sv["<TRANSLATE>"], sv["<EN>"]]
-        + en
-        + [sv["<HR>"]]
-        + hr
-        + [sv["<EOS>"]]
-    )
-
-
-def encode_macocu_bs_en(doc, tok):
-    sv = tok._special_vocab
-    bs = tok.tokenize(doc["bs"])
-    en = tok.tokenize(doc["en"])
-    return (
-        [sv["<TRANSLATE>"], sv["<BS>"]]
-        + bs
-        + [sv["<EN>"]]
-        + en
-        + [sv["<EOS>"]]
-        + [sv["<TRANSLATE>"], sv["<EN>"]]
-        + en
-        + [sv["<BS>"]]
-        + bs
-        + [sv["<EOS>"]]
-    )
-
-
-### -------
-### FINEWEB
-### -------
-
-
-def encode_fineweb_hr(doc, tok):
-    sv = tok._special_vocab
-    return [sv["<HR>"], *tok.tokenize(doc["text"]), sv["<EOS>"]]
-
-
-def encode_fineweb_bs(doc, tok):
-    sv = tok._special_vocab
-    return [sv["<BS>"], *tok.tokenize(doc["text"]), sv["<EOS>"]]
-
-
-def encode_fineweb_en(doc, tok):
-    sv = tok._special_vocab
-    return [sv["<EN>"], *tok.tokenize(doc["text"]), sv["<EOS>"]]
-
-
 ENCODERS_REGISTRY = {
-    "classla_hr": encode_classla_hr,
-    "classla_bs": encode_classla_bs,
-    "macocu_hr_en": encode_macocu_hr_en,
-    "macocu_bs_en": encode_macocu_bs_en,
-    "fineweb_en": encode_fineweb_en,
-    "fineweb_hr": encode_fineweb_hr,
-    "fineweb_bs": encode_fineweb_bs,
+    ### v2
+    "encode_simple": encodings.encode_simple,
+    "encode_hr_en": encodings.encode_hr_en,
+    "encode_bs_en": encodings.encode_bs_en,
+    ### v1
+    "classla_hr": encodings.encode_classla_hr,
+    "classla_bs": encodings.encode_classla_bs,
+    "macocu_hr_en": encodings.encode_macocu_hr_en,
+    "macocu_bs_en": encodings.encode_macocu_bs_en,
+    "fineweb_en": encodings.encode_fineweb_en,
+    "fineweb_hr": encodings.encode_fineweb_hr,
+    "fineweb_bs": encodings.encode_fineweb_bs,
+
+
 }
 
 
@@ -144,7 +76,6 @@ def json_worker(shard, cfg, encode_fn, tokenizer, output_path, dtype=np.uint32):
 
     start_byte, end_byte = shard
 
-    #print(f"PID {os.getpid()}: starting shard {start_byte}", flush=True)
     tokens = []
     with open(cfg.dataset_path, mode="rb") as file:
         curr_byte = file.seek(start_byte)
@@ -157,22 +88,27 @@ def json_worker(shard, cfg, encode_fn, tokenizer, output_path, dtype=np.uint32):
             curr_byte = file.tell()
 
     np.save(output_path, np.array(tokens, dtype=dtype))
-    #print(f"Saved {output_path}: {len(tokens)} tokens", flush=True)
 
 
 def json_shards(cfg):
     n_bytes = os.path.getsize(cfg.dataset_path)
+
+    if cfg.max_docs is not None:
+        with open(cfg.dataset_path, mode="rb") as file:
+            for _ in range(cfg.max_docs):
+                if not file.readline():
+                    break
+            n_bytes = file.tell()
+
     shard_len = n_bytes // cfg.n_shards
     offsets = [0]
+
     with open(cfg.dataset_path, mode="rb") as file:
-        docs = 0
         for i in range(1, cfg.n_shards):
             file.seek(shard_len * i)
             file.readline()
             offsets.append(file.tell())
-            docs += 1
-            if cfg.max_docs is not None and docs >= cfg.max_docs:
-                break
+
     offsets.append(n_bytes)
     return list(zip(offsets[:-1], offsets[1:], strict=True))
 
@@ -187,6 +123,7 @@ def hf_worker(shard, cfg, encode_fn, tokenizer, output_path, dtype=np.uint32):
         if line_tokenized is not None:
             tokens.extend(line_tokenized)
         docs += 1
+
         if cfg.max_docs is not None and docs >= cfg.max_docs:
             break
     np.save(output_path, np.array(tokens, dtype=dtype))
@@ -202,6 +139,7 @@ SOURCES_REGISTRY = {"json": (json_worker, json_shards), "hf": (hf_worker, hf_sha
 def main():
 
     cfg = load_config()
+    print(cfg)
     print("\n[INFO] Loaded configuration:")
     print(OmegaConf.to_yaml(cfg))
 
@@ -240,14 +178,15 @@ def main():
             )
         print("All tasks submitted", flush=True)
         from tqdm import tqdm
+
         for future in tqdm(concurrent.futures.as_completed(futures), total=len(futures), desc="Processing shards"):
             try:
                 future.result()
-                #print("A shard completed", flush=True)
+                # print("A shard completed", flush=True)
             except Exception:
                 traceback.print_exc()
                 executor.shutdown(cancel_futures=True)
-           
+
                 raise
 
     print("[INFO] Gathering shard lengths...", flush=True)
