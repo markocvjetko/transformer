@@ -26,6 +26,8 @@ dependencies = [
     "python-dotenv",
     "omegaconf",
     "randomname",
+    "liger-kernel>=0.8.5",
+    "numba",
 ]
 
 [project.optional-dependencies]
